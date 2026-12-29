@@ -151,17 +151,16 @@ jobs:
           Pop-Location
           Write-Host "PACKAGING PASS isDryRun=$isDryRun"
 
-            - name: Silent install smoke test
-              shell: pwsh
-              run: |
-                $v = (Get-Content release-out/update.json -Raw | ConvertFrom-Json).version
-                $dest = Join-Path $env:RUNNER_TEMP 'install-smoke'
-                $p = Start-Process (Join-Path $PWD "release-out/calendar-memo-$v-setup.exe") -ArgumentList "/S","/D=$dest" -Wait -PassThru -WindowStyle Hidden
-                if ($p.ExitCode -ne 0) { throw "silent install rc=$($p.ExitCode)" }
-                $found = Get-ChildItem $dest -Filter '*.exe' | Where-Object { $_.Name -notin @('StarCodeDevUpdater.exe','Uninstall.exe') } | Select-Object -First 1
-                if (-not $found) { throw 'installed business exe not found' }
-                Write-Host "SILENT INSTALL PASS: $($found.Name)"
-
+      - name: Silent install smoke test
+        shell: pwsh
+        run: |
+          $v = (Get-Content release-out/update.json -Raw | ConvertFrom-Json).version
+          $dest = Join-Path $env:RUNNER_TEMP 'install-smoke'
+          $p = Start-Process (Join-Path $PWD "release-out/calendar-memo-$v-setup.exe") -ArgumentList "/S","/D=$dest" -Wait -PassThru -WindowStyle Hidden
+          if ($p.ExitCode -ne 0) { throw "silent install rc=$($p.ExitCode)" }
+          $found = Get-ChildItem $dest -Filter '*.exe' | Where-Object { $_.Name -notin @('StarCodeDevUpdater.exe','Uninstall.exe') } | Select-Object -First 1
+          if (-not $found) { throw 'installed business exe not found' }
+          Write-Host "SILENT INSTALL PASS: $($found.Name)"
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
