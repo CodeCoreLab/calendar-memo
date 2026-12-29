@@ -189,7 +189,7 @@ jobs:
           cd release-out
           ls -lh
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes "星码台自动更新版本 $VERSION" --latest
+            gh release create "$TAG" --target "${{ github.sha }}" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes "星码台自动更新版本 $VERSION" --latest
           fi
           gh release upload "$TAG" "calendar-memo-$VERSION-setup.exe" "calendar-memo-$VERSION-win-x64.zip" update.json update.json.sig SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
           echo "Published release $TAG"
