@@ -1,0 +1,187 @@
+name: autoupdate-release
+
+# 独立自动更新发布流（所有编译/打包/签名均在 GitHub windows-latest 完成，不依赖本地编译）。
+# - dry_run=true（默认）：只编译、打包、校验产物，不读签名私钥、不写 Release。
+# - 推 v* tag，或 workflow_dispatch 设 dry_run=false：签名 update.json 并发布 GitHub Release。
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '只构建并校验产物，不上传 Release、不使用签名私钥'
+        type: boolean
+        default: true
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: autoupdate-release-calendar-memo-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      TOOL_ID: 'calendar-memo'
+      TOOL_NAME: '日历备忘录'
+      REPOSITORY: 'CodeCoreLab/calendar-memo'
+      ASSET_PREFIX: 'calendar-memo'
+      PUBLIC_KEY: 'CT1dERp4An88IZKUpfZP4kg+NN797SeQ7U+bi1DhF1A='
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: CodeCoreLab/starcodedev-updater
+          ref: '8ad3029218ee88b0223c68dc2e09073d61cf6c63'
+          path: updater-toolkit
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install signing helper dependency
+        run: python -m pip install cryptography==46.0.3
+
+      - name: Resolve and assert authoritative version
+        id: ver
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tc = (Get-Content 'tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
+          $m = Select-String -Path 'tauri/Cargo.toml' -Pattern '^version = "([^"]+)"' | Select-Object -First 1
+          $cv = $m.Matches[0].Groups[1].Value
+          if ($tc -ne $cv) { throw "version mismatch tauri.conf=$tc Cargo=$cv" }
+          $version = $tc
+
+
+      - name: Build business payload (GitHub hosted runner)
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          # 原生 PyInstaller onedir 桌面版：托盘 + Flask + MCP，data/ 在 exe 同级，升级不丢数据
+          python -m pip install -r requirements.lock -r requirements-dev.lock
+          if ($LASTEXITCODE -ne 0) { throw 'pip install failed' }
+          python -m PyInstaller --clean --noconfirm memo.spec
+          if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed' }
+          New-Item -ItemType Directory -Force -Path payload | Out-Null
+          Copy-Item -Recurse -Force 'dist/日历备忘录/*' payload/
+          if (Test-Path 'payload/data') { Remove-Item 'payload/data' -Recurse -Force }
+          $app = Get-ChildItem payload -Filter '*.exe' | Where-Object { $_.Name -ne 'Uninstall.exe' } | Select-Object -First 1
+          if (-not $app) { throw 'missing built app exe' }
+          Write-Host "calendar-memo exe: $($app.Name)"
+
+
+      - name: Package installer, portable zip and update manifest
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          PRIVATE_KEY_SECRET: ${{ secrets.STARCODEDEV_SIGNING_PRIVATE_KEY }}
+          DRY_RUN_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isPushTag = '${{ github.event_name }}' -eq 'push'
+          $isDryRun = $true
+          if ($isPushTag -or ($env:DRY_RUN_INPUT -eq 'false')) { $isDryRun = $false }
+          $outDir = Join-Path $env:GITHUB_WORKSPACE 'release-out'
+          $relArgs = @{
+            ToolId = $env:TOOL_ID; ToolName = $env:TOOL_NAME; Version = $env:VERSION
+            Repository = $env:REPOSITORY; Executable = '日历备忘录.exe'; PayloadDir = 'payload'
+            PublicKey = $env:PUBLIC_KEY; OutputDir = $outDir; AssetPrefix = $env:ASSET_PREFIX
+            Arguments = @(); Processes = @('日历备忘录.exe')
+            ReleaseTag = ''; LaunchOnStart = $true
+            AliasExecutable = ''
+            RequireAdmin = $false; NoShortcuts = $false
+          }
+          if ($isDryRun) {
+            $relArgs['SkipSign'] = $true
+          } else {
+            if ([string]::IsNullOrWhiteSpace($env:PRIVATE_KEY_SECRET)) { throw '缺少 STARCODEDEV_SIGNING_PRIVATE_KEY Secret' }
+            $relArgs['PrivateKey'] = $env:PRIVATE_KEY_SECRET
+          }
+          & .\updater-toolkit\scripts\release-package.ps1 @relArgs
+          if ($LASTEXITCODE -ne 0) { throw "release-package failed: $LASTEXITCODE" }
+
+          # 产物侧断言：payload 必备文件、配置字段、清单哈希与大小
+          $payloadDir = Join-Path $outDir 'payload'
+          foreach ($f in @('StarCodeDevUpdater.exe', 'update-config.json', '日历备忘录.exe')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $payloadDir $f))) { throw "payload missing: $f" }
+          }
+          if ('' -ne '') {
+            if (-not (Test-Path -LiteralPath (Join-Path $payloadDir ''))) { throw 'payload missing alias exe' }
+          }
+          $cfg = Get-Content (Join-Path $payloadDir 'update-config.json') -Raw | ConvertFrom-Json
+          if ($cfg.version -ne $env:VERSION -or $cfg.public_key -ne $env:PUBLIC_KEY -or $cfg.tool_id -ne $env:TOOL_ID) {
+            throw "update-config.json assertion failed: $($cfg | ConvertTo-Json -Compress)"
+          }
+          $manifest = Get-Content (Join-Path $outDir 'update.json') -Raw | ConvertFrom-Json
+          if ($manifest.version -ne $env:VERSION -or $manifest.tool_id -ne $env:TOOL_ID) {
+            throw "update.json assertion failed: $($manifest | ConvertTo-Json -Compress)"
+          }
+          $setupPath = Join-Path $outDir "$($env:ASSET_PREFIX)-$($env:VERSION)-setup.exe"
+          $actualHash = (Get-FileHash -Algorithm SHA256 $setupPath).Hash.ToLower()
+          if ($actualHash -ne $manifest.sha256 -or (Get-Item $setupPath).Length -ne [long]$manifest.size) {
+            throw 'installer hash/size mismatch with update.json'
+          }
+          if (-not $isDryRun) {
+            if (-not (Test-Path (Join-Path $outDir 'update.json.sig'))) { throw 'missing update.json.sig after signing' }
+            $pyVerify = "import base64,json,sys;from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey as K;d=sys.argv[1];m=json.load(open(d+'/update.json',encoding='utf-8'));s=base64.b64decode(open(d+'/update.json.sig',encoding='utf-8').read().strip());p=(m['tool_id']+'\n'+m['version']+'\n'+m['asset']+'\n'+m['sha256']+'\n'+str(m['size'])+'\n').encode();K.from_public_bytes(base64.b64decode(sys.argv[2])).verify(s,p);print('Ed25519 signature verified against public key')"
+            python -c $pyVerify $outDir $env:PUBLIC_KEY
+            if ($LASTEXITCODE -ne 0) { throw 'public key signature verification failed' }
+          }
+          $zipPath = Join-Path $outDir "$($env:ASSET_PREFIX)-$($env:VERSION)-win-x64.zip"
+          Compress-Archive -Path (Join-Path $payloadDir '*') -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          $sums = @("$($env:ASSET_PREFIX)-$($env:VERSION)-setup.exe", "$($env:ASSET_PREFIX)-$($env:VERSION)-win-x64.zip", 'update.json')
+          Push-Location $outDir
+          Remove-Item SHA256SUMS.txt -ErrorAction SilentlyContinue
+          foreach ($s in $sums) { $h = (Get-FileHash -Algorithm SHA256 $s).Hash.ToLower(); "$h  $s" | Out-File -Append -Encoding ascii SHA256SUMS.txt }
+          Pop-Location
+          Write-Host "PACKAGING PASS isDryRun=$isDryRun"
+
+            - name: Silent install smoke test
+              shell: pwsh
+              run: |
+                $v = (Get-Content release-out/update.json -Raw | ConvertFrom-Json).version
+                $dest = Join-Path $env:RUNNER_TEMP 'install-smoke'
+                $p = Start-Process (Join-Path $PWD "release-out/calendar-memo-$v-setup.exe") -ArgumentList "/S","/D=$dest" -Wait -PassThru -WindowStyle Hidden
+                if ($p.ExitCode -ne 0) { throw "silent install rc=$($p.ExitCode)" }
+                $found = Get-ChildItem $dest -Filter '*.exe' | Where-Object { $_.Name -notin @('StarCodeDevUpdater.exe','Uninstall.exe') } | Select-Object -First 1
+                if (-not $found) { throw 'installed business exe not found' }
+                Write-Host "SILENT INSTALL PASS: $($found.Name)"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: calendar-memo-release
+          path: |
+            release-out/*-setup.exe
+            release-out/*-win-x64.zip
+            release-out/update.json
+            release-out/update.json.sig
+            release-out/SHA256SUMS.txt
+            release-out/release-*.log
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish to GitHub Release
+        if: ${{ (github.event_name == 'push') || (github.event.inputs.dry_run == false) }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          CHANNEL_TAG: ''
+        run: |
+          set -euo pipefail
+          TAG="${CHANNEL_TAG:-v$VERSION}"
+          cd release-out
+          ls -lh
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes "星码台自动更新版本 $VERSION" --latest
+          fi
+          gh release upload "$TAG" "calendar-memo-$VERSION-setup.exe" "calendar-memo-$VERSION-win-x64.zip" update.json update.json.sig SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
+          echo "Published release $TAG"
