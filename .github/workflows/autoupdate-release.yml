@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: CodeCoreLab/starcodedev-updater
-          ref: 'b51176a9e36e589307af23d769742adfef2ce54d'
+          ref: '616da00aa6f9f51699b5f4bb4153bd098be37577'
           path: updater-toolkit
           persist-credentials: false
 
